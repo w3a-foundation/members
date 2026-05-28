@@ -1,0 +1,96 @@
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-registry:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate REGISTRY.md row shape
+        run: |
+          set -euo pipefail
+          # Every Member row in REGISTRY.md is a markdown table line of
+          # the form:
+          #   | W3A-MBR-NNN | <Name> | <…> | **STATUS** | YYYY-MM-DD (…)? |
+          # Required columns: Reference, Name, Status, Admitted.
+          # We pick up any line containing the W3A-MBR-NNN reference
+          # and assert all four required cells are non-empty.
+          python3 <<'PY'
+          import re, sys, pathlib
+          ROW = re.compile(r'^\|\s*`(W3A-MBR-\d{3})`\s*\|(.+)\|\s*$')
+          STATUS = {'ACTIVE','APPLICANT','PROBATIONARY','SUSPENDED','DEPARTED'}
+          DATE = re.compile(r'\b(\d{4})-(\d{2})-(\d{2})\b')
+
+          reg = pathlib.Path('REGISTRY.md')
+          if not reg.exists():
+              print('REGISTRY.md not found', file=sys.stderr); sys.exit(1)
+
+          errors = []
+          for lineno, raw in enumerate(reg.read_text().splitlines(), 1):
+              m = ROW.match(raw)
+              if not m: continue
+              ref = m.group(1)
+              cells = [c.strip() for c in m.group(2).split('|')]
+              # Allow either Chain (4 cells: name|role|status|admitted) or
+              # Regulated (5 cells: name|jurisdiction|licensing|status|admitted).
+              if len(cells) not in (4, 5):
+                  errors.append(f'{lineno}: {ref} — expected 4 or 5 cells, got {len(cells)}')
+                  continue
+              name, status, admitted = cells[0], cells[-2], cells[-1]
+              if not name:
+                  errors.append(f'{lineno}: {ref} — empty name')
+              s = status.strip('* ')
+              if s not in STATUS:
+                  errors.append(f'{lineno}: {ref} — status "{s}" not in {sorted(STATUS)}')
+              if not DATE.search(admitted):
+                  errors.append(f'{lineno}: {ref} — no YYYY-MM-DD in admitted cell: "{admitted}"')
+
+          if errors:
+              print('REGISTRY.md validation failures:')
+              for e in errors: print(' -', e)
+              sys.exit(1)
+          print('REGISTRY.md OK')
+          PY
+
+      - name: Verify AUDIT_LOG.md is append-only vs main
+        # Skip on direct main push: there is no "main" sibling to diff
+        # against. The check matters on PRs and on tag branches.
+        if: github.ref != 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          git fetch origin main --depth=1 || true
+          # Extract the existing log section (between the first and
+          # second `---` lines) from origin/main vs HEAD. If any line
+          # that was in main is missing from HEAD, the log was
+          # rewritten and the change is rejected.
+          extract() {
+            awk '
+              /^---$/ { c++; if (c==2) exit; if (c==1) { in_body=1; next } }
+              in_body { print }
+            ' "$1"
+          }
+          git show origin/main:AUDIT_LOG.md > /tmp/main.md 2>/dev/null || { echo "no AUDIT_LOG.md on main yet; skipping"; exit 0; }
+          extract /tmp/main.md > /tmp/main.body
+          extract AUDIT_LOG.md > /tmp/head.body
+          missing=$(comm -23 <(sort -u /tmp/main.body) <(sort -u /tmp/head.body) | grep -v '^[[:space:]]*$' || true)
+          if [ -n "${missing}" ]; then
+            echo "AUDIT_LOG.md is not append-only — lines from main are missing:"
+            printf '%s\n' "${missing}"
+            exit 1
+          fi
+          echo "AUDIT_LOG.md is append-only vs origin/main"
